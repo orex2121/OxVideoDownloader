@@ -11,6 +11,10 @@ ffmpeg/
 config.json
 tasks.json
 .thumbnails/
+.yt_profile/
+.yt_cookies.txt
+.yt_avatar.png
+.yt_account.json
 
 # Python caches
 __pycache__/

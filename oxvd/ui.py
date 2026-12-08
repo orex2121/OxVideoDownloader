@@ -12,6 +12,7 @@ import tkinter as tk
 import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
+from . import auth
 from . import core
 from . import i18n
 from .i18n import T, set_lang, plural, LANGS
@@ -65,6 +66,10 @@ CONFIG_FILE = os.path.join(ROOT, "config.json")
 TASKS_FILE = os.path.join(ROOT, "tasks.json")
 THUMB_DIR = os.path.join(ROOT, ".thumbnails")
 THUMB_INDEX = os.path.join(THUMB_DIR, "index.json")
+YT_PROFILE_DIR = os.path.join(ROOT, ".yt_profile")
+YT_COOKIES_FILE = os.path.join(ROOT, ".yt_cookies.txt")
+YT_AVATAR_FILE = os.path.join(ROOT, ".yt_avatar.png")
+YT_ACCOUNT_META = os.path.join(ROOT, ".yt_account.json")
 
 
 def default_download_folder():
@@ -195,7 +200,7 @@ def set_theme(name):
 ICON_DIR = os.path.join(ROOT, "assets")
 
 try:
-    from PIL import Image, ImageTk
+    from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
     HAS_PIL = True
 except ImportError:
     HAS_PIL = False
@@ -213,6 +218,7 @@ class App:
         self._cv_folder = ensure_download_folder(
             self.cfg.get("convert_folder") or self.folder)
         self.cookies_browser = self.cfg.get("cookies_browser") or None
+        self.cookies_file = self.cfg.get("cookies_file") or ""
         self.history = self.cfg.get("history", [])[:10]
         if configured_folder != self.folder:
             self.cfg["download_folder"] = self.folder
@@ -257,6 +263,7 @@ class App:
         self.root.configure(bg=WHITE)
         self._env = {"ffmpeg": self.ffmpeg, "ffprobe": self.ffprobe,
                      "cookies_browser": self.cookies_browser,
+                     "cookies_file": self.cookies_file,
                      "retry_delay": int(self.cfg.get("retry_delay", 10))}
 
         self._icons = {}
@@ -433,6 +440,7 @@ class App:
     def _save_config(self):
         self.cfg.update({"download_folder": self.folder,
                          "cookies_browser": self.cookies_browser,
+                         "cookies_file": self.cookies_file,
                          "history": self.history})
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
@@ -737,6 +745,7 @@ class App:
         self._search_job = None
         sbox = tk.Frame(strip, bg=FIELD, highlightthickness=1,
                         highlightbackground=SEP)
+        self._sbox = sbox
         sbox.place(relx=1.0, x=-286, y=9, width=240, height=26)
         mag_img = self._img("search.png")
         mag = tk.Label(sbox, bg=FIELD, bd=0)
@@ -753,6 +762,13 @@ class App:
             "<Button-1>", lambda e: (self.search_var.set(""),
                                      self.search.focus_set()))
         self.search_var.trace_add("write", self._search_changed)
+
+        # YouTube account avatar (when signed in) or Sign-in button on the
+        # main header strip so it is always visible across every tab.
+        self.yt_header_host = tk.Frame(strip, bg=BG)
+        self._yt_avatar_photo = None
+        self._yt_profile_fetched = False
+        self._refresh_yt_auth_ui()
 
         bar = tk.Frame(self.root, bg=BAR, height=26)
         bar.pack(side="bottom", fill="x")
@@ -792,7 +808,7 @@ class App:
         # re-placed on resize (see relayout), so the tab keeps equal
         # left/right margins at any window width.
         form.place(x=0, y=76, anchor="nw", relwidth=1.0, width=0,
-                   height=410)
+                   height=470)
         specs = []
 
         def put(w, x, y, wd=None, h=None, **kw):
@@ -905,8 +921,11 @@ class App:
             anchor="w")
         self.d_cookies = ttk.Combobox(
             self.d_moreframe, state="readonly",
-            values=["none", "chrome", "edge", "firefox", "brave"])
-        self.d_cookies.set(self.cookies_browser or "none")
+            values=["none", "cookies.txt", "firefox", "edge", "chrome",
+                    "brave"])
+        self.d_cookies.set(
+            "cookies.txt" if self.cookies_browser == "file"
+            else (self.cookies_browser or "none"))
         put(self.d_cookies, lambda g: g["L"], 26, lambda g: g["HALF"], 28)
         lab_seg = tk.Label(self.d_moreframe, text=T("Concurrent segments:"),
                            bg=WHITE, fg=FG, font=("Segoe UI", 9))
@@ -952,9 +971,56 @@ class App:
         self.d_cv_codec.bind("<<ComboboxSelected>>", _cv_choice)
         self._fill_cv_codec()
 
+        # row 3: optional cookies.txt file path (shown when "cookies.txt"
+        # is selected in Sign-in cookies).
+        lab_cf = tk.Label(self.d_moreframe, text=T("Cookies file:"),
+                          bg=WHITE, fg=FG, font=("Segoe UI", 9))
+        put(lab_cf, lambda g: g["L"], 94, lambda g: g["CW"], None, anchor="w")
+        self.d_cookies_file = tk.Entry(
+            self.d_moreframe, bg=FIELD, fg=FG, insertbackground=FG,
+            relief="flat", highlightthickness=1, highlightbackground=SEP,
+            font=("Segoe UI", 9))
+        if self.cookies_file:
+            self.d_cookies_file.insert(0, self.cookies_file)
+        put(self.d_cookies_file, lambda g: g["L"], 116,
+            lambda g: g["CW"] - 110, 28)
+        btn_cf = tk.Button(
+            self.d_moreframe, text=T("Browse..."), bd=1, relief="solid",
+            bg=WHITE, fg=FG, activebackground=PRESSED,
+            font=("Segoe UI", 9, "bold"), cursor="hand2",
+            command=self._browse_cookies_file)
+        put(btn_cf, lambda g: g["X0"] + g["CW"] - 102, 116, 102, 28)
+
+        def _sync_more_height():
+            if self.d_more.get():
+                h = 154 if self.cookies_browser == "file" else 94
+                self.d_moreframe.place(x=0, y=306, relwidth=1.0, width=0,
+                                       height=h)
+        self._sync_more_height = _sync_more_height
+
+        def _cookies_changed(_e=None):
+            cb = self.d_cookies.get()
+            self.cookies_browser = (
+                "file" if cb == "cookies.txt"
+                else (None if cb == "none" else cb))
+            self.cookies_file = self.d_cookies_file.get().strip()
+            self._env["cookies_browser"] = self.cookies_browser
+            self._env["cookies_file"] = self.cookies_file
+            self._save_config()
+            _sync_more_height()
+            self._refresh_yt_auth_ui()
+            if self.d_url.get().strip():
+                self._load_audio_tracks()
+
+        self._apply_cookies_settings = _cookies_changed
+        self.d_cookies.bind("<<ComboboxSelected>>", _cookies_changed)
+        for ev in ("<Return>", "<FocusOut>"):
+            self.d_cookies_file.bind(ev, _cookies_changed)
+
         def show_more(event=None):
+            h = 154 if self.cookies_browser == "file" else 94
             self.d_moreframe.place(x=0, y=306, relwidth=1.0, width=0,
-                                   height=94)
+                                   height=h)
         self._show_more_cb = show_more
 
         def relayout(*_):
@@ -1012,6 +1078,241 @@ class App:
         cur = self.d_cv_codec.get() or self.cfg.get("dl_codec", "")
         self.d_cv_codec.set(cur if cur in vals else vals[0])
 
+    def _make_avatar_photo(self, avatar_path, name="", size=28):
+        """Render a crisp anti-aliased circular avatar (or initial badge)."""
+        if not HAS_PIL:
+            return None
+        scale = 4
+        sz = size * scale
+        ring = 2 * scale
+        canvas = Image.new("RGBA", (sz, sz), BG)
+        mask = Image.new("L", (sz, sz), 0)
+        mdraw = ImageDraw.Draw(mask)
+        mdraw.ellipse((ring, ring, sz - ring - 1, sz - ring - 1), fill=255)
+
+        inner = None
+        if avatar_path and os.path.isfile(avatar_path):
+            try:
+                with Image.open(avatar_path) as im:
+                    inner = ImageOps.fit(
+                        im.convert("RGBA"), (sz, sz),
+                        method=Image.Resampling.LANCZOS)
+            except Exception:
+                inner = None
+
+        if inner is None:
+            inner = Image.new("RGBA", (sz, sz), BLUE)
+            idraw = ImageDraw.Draw(inner)
+            ch = (name.strip()[:1] or "Y").upper()
+            try:
+                font = ImageFont.truetype("seguisb.ttf", int(sz * 0.48))
+            except Exception:
+                font = ImageFont.load_default()
+            bbox = idraw.textbbox((0, 0), ch, font=font)
+            tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+            idraw.text(
+                ((sz - tw) / 2 - bbox[0], (sz - th) / 2 - bbox[1]),
+                ch, fill="white", font=font)
+
+        # Subtle ring around the circular avatar so it stands out on BG
+        rdraw = ImageDraw.Draw(canvas)
+        rdraw.ellipse((0, 0, sz - 1, sz - 1), fill=GREEN)
+        canvas.paste(inner, (0, 0), mask)
+        out = canvas.resize((size, size), Image.Resampling.LANCZOS)
+        return ImageTk.PhotoImage(out)
+
+    def _fetch_yt_profile_async(self, cookies_file):
+        self._yt_profile_fetched = True
+
+        def _worker():
+            res = auth.fetch_yt_account_info(
+                cookies_file, YT_AVATAR_FILE, YT_ACCOUNT_META)
+            if res:
+                try:
+                    self.root.after(0, self._refresh_yt_auth_ui)
+                except tk.TclError:
+                    pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_yt_auth_ui(self):
+        if not hasattr(self, "yt_header_host"):
+            return
+        for w in self.yt_header_host.winfo_children():
+            w.destroy()
+        signed_in = (
+            self.cookies_browser == "file"
+            and bool(self.cookies_file)
+            and auth.has_yt_auth_cookies(self.cookies_file)
+        )
+        if signed_in:
+            self.yt_header_host.place(relx=1.0, x=-68, y=8, width=28, height=28)
+            self._sbox.place(relx=1.0, x=-318, y=9, width=240, height=26)
+            info = auth.load_cached_account_info(
+                YT_ACCOUNT_META, YT_AVATAR_FILE)
+            acc_name = info.get("name") or ""
+            photo = self._make_avatar_photo(
+                info.get("avatar_path"), acc_name, size=28)
+            self._yt_avatar_photo = photo
+            if photo is not None:
+                mb = tk.Menubutton(
+                    self.yt_header_host, image=photo, bd=0, bg=BG,
+                    activebackground=PRESSED, highlightthickness=0,
+                    cursor="hand2", direction="below")
+            else:
+                mb = tk.Menubutton(
+                    self.yt_header_host, text=(acc_name[:1] or "Y").upper(),
+                    bd=0, bg=BLUE, fg="white", activebackground=PRESSED,
+                    font=("Segoe UI", 10, "bold"), cursor="hand2",
+                    direction="below")
+            mb.pack(fill="both", expand=True)
+
+            menu = self._themed_menu(mb)
+            header_lbl = (
+                f"\u25cf {acc_name}" if acc_name
+                else "\u25cf " + T("YouTube: signed in"))
+            menu.add_command(label=header_lbl, state="disabled")
+            menu.add_separator()
+            menu.add_command(
+                label=T("Switch account..."), command=self._sign_in_youtube)
+            menu.add_command(
+                label=T("Sign out"), command=self._sign_out_youtube)
+            mb["menu"] = menu
+
+            tip_txt = (
+                f"YouTube: {acc_name}" if acc_name
+                else T("YouTube: signed in"))
+            self._tip(mb, tip_txt)
+
+            if not self._yt_profile_fetched:
+                self._fetch_yt_profile_async(self.cookies_file)
+        else:
+            self.yt_header_host.place(relx=1.0, x=-114, y=9, width=74, height=26)
+            self._sbox.place(relx=1.0, x=-364, y=9, width=240, height=26)
+            btn = tk.Button(
+                self.yt_header_host, text=T("Sign in"), bd=0,
+                bg=BLUE, fg="white",
+                activebackground=shade(BLUE, -0.25),
+                activeforeground="white",
+                font=("Segoe UI", 9, "bold"), cursor="hand2",
+                command=self._sign_in_youtube)
+            btn.pack(fill="both", expand=True)
+            self._tip(btn, T("Sign in to YouTube (Google)"))
+
+    def _sign_in_youtube(self):
+        dlg = tk.Toplevel(self.root)
+        self._titlebar(dlg)
+        dlg.title(T("YouTube Sign-In"))
+        dlg.resizable(False, False)
+        dlg.configure(bg=WHITE)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        status_var = tk.StringVar(
+            value=T(
+                "A browser window has been opened.\n\n"
+                "1. Sign in to your Google account on YouTube.\n"
+                "2. Wait until YouTube finishes loading.\n"
+                "3. Close that browser window — cookies will be imported automatically."
+            ))
+        tk.Label(
+            dlg, textvariable=status_var, bg=WHITE, fg=FG,
+            font=("Segoe UI", 9), wraplength=400, justify="left"
+        ).pack(padx=18, pady=(16, 12))
+
+        cancel_ev = threading.Event()
+
+        def _cancel():
+            cancel_ev.set()
+            btn_cancel.configure(state="disabled")
+
+        btn_cancel = tk.Button(
+            dlg, text=T("Cancel"), bd=1, relief="solid", bg=WHITE, fg=FG,
+            activebackground=PRESSED, font=("Segoe UI", 9), padx=16, pady=3,
+            command=_cancel)
+        btn_cancel.pack(pady=(0, 14))
+        dlg.protocol("WM_DELETE_WINDOW", _cancel)
+
+        q = queue.Queue()
+
+        def _on_status(stage):
+            if stage == "exporting":
+                q.put(("status", T("Importing cookies from browser...")))
+
+        def _worker():
+            ok, msg = auth.sign_in_youtube(
+                YT_PROFILE_DIR, YT_COOKIES_FILE,
+                on_status=_on_status, cancel_event=cancel_ev)
+            if ok:
+                auth.fetch_yt_account_info(
+                    YT_COOKIES_FILE, YT_AVATAR_FILE, YT_ACCOUNT_META)
+            q.put(("done", (ok, msg)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        def _poll():
+            try:
+                while True:
+                    kind, payload = q.get_nowait()
+                    if kind == "status":
+                        status_var.set(payload)
+                    elif kind == "done":
+                        ok, msg = payload
+                        try:
+                            dlg.destroy()
+                        except tk.TclError:
+                            pass
+                        if ok:
+                            self._yt_profile_fetched = True
+                            self.d_cookies.set("cookies.txt")
+                            self.d_cookies_file.delete(0, "end")
+                            self.d_cookies_file.insert(0, YT_COOKIES_FILE)
+                            self._apply_cookies_settings()
+                            self._refresh_yt_auth_ui()
+                            messagebox.showinfo(
+                                APP_NAME,
+                                T("Signed in to YouTube. You can now download videos."))
+                        elif not cancel_ev.is_set():
+                            messagebox.showwarning(APP_NAME, msg)
+                        return
+            except queue.Empty:
+                pass
+            if dlg.winfo_exists():
+                self.root.after(150, _poll)
+
+        self.root.after(150, _poll)
+
+    def _sign_out_youtube(self):
+        if not messagebox.askyesno(
+            APP_NAME,
+            T("Sign out of YouTube and delete saved sign-in cookies?")
+        ):
+            return
+        auth.sign_out_youtube(
+            YT_PROFILE_DIR, YT_COOKIES_FILE, YT_AVATAR_FILE, YT_ACCOUNT_META)
+        self._yt_profile_fetched = False
+        if (os.path.normcase(os.path.abspath(self.cookies_file or ""))
+                == os.path.normcase(os.path.abspath(YT_COOKIES_FILE))):
+            self.d_cookies.set("none")
+            self.d_cookies_file.delete(0, "end")
+            self._apply_cookies_settings()
+        self._refresh_yt_auth_ui()
+
+    def _browse_cookies_file(self):
+        init_dir = os.path.dirname(self.cookies_file) if self.cookies_file else ROOT
+        if not os.path.isdir(init_dir):
+            init_dir = ROOT
+        path = filedialog.askopenfilename(
+            title=T("Cookies file"),
+            initialdir=init_dir,
+            filetypes=[(T("Text files"), "*.txt"), (T("All files"), "*.*")])
+        if not path:
+            return
+        self.d_cookies_file.delete(0, "end")
+        self.d_cookies_file.insert(0, path)
+        self.d_cookies.set("cookies.txt")
+        self._apply_cookies_settings()
+
     def _toggle_more(self):
         if self.d_more.get():
             self.d_moreframe.place_forget()
@@ -1042,7 +1343,8 @@ class App:
 
         def worker():
             try:
-                result.put(core.audio_tracks(url, self.cookies_browser))
+                result.put(core.audio_tracks(
+                    url, self.cookies_browser, self.cookies_file))
             except Exception:
                 result.put([])
 
@@ -2315,6 +2617,8 @@ class App:
             (T("Size:"), t.size_display() or "-"),
             (T("Options:"), opt_text),
         ]
+        if t.note:
+            rows.append((T("Error:"), t.note))
         for i, (k, v) in enumerate(rows):
             tk.Label(dlg, text=k, bg=WHITE, fg=SUB,
                      font=("Segoe UI", 9, "bold")
@@ -2404,8 +2708,12 @@ class App:
         self.cfg.update({"dl_container": self.d_cv_cont.get(),
                          "dl_codec": self.d_cv_codec.get()})
         cb = self.d_cookies.get()
-        self.cookies_browser = None if cb == "none" else cb
+        self.cookies_browser = (
+            "file" if cb == "cookies.txt"
+            else (None if cb == "none" else cb))
+        self.cookies_file = self.d_cookies_file.get().strip()
         self._env["cookies_browser"] = self.cookies_browser
+        self._env["cookies_file"] = self.cookies_file
         self._save_config()
         if start:
             self.start_task(t)
