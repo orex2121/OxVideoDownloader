@@ -2,10 +2,12 @@
 
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sysconfig
 import threading
 import time
 import urllib.request
@@ -132,12 +134,85 @@ def audio_fmt(level, language=None):
     return preferred + "/" + default if language else default
 
 
-def audio_tracks(url, cookies_browser=None):
+_NON_RETRYABLE_ERRORS = (
+    "sign in to confirm you",
+    "login required",
+    "failed to decrypt with dpapi",
+    "cookies database",
+    "cookies file",
+    "cookie file",
+    "private video",
+    "video unavailable",
+    "this video is not available",
+    "this video has been removed",
+    "unsupported url",
+    "members-only",
+    "join this channel",
+    "age-restricted",
+    "requested format is not available",
+    "account associated with this video has been terminated",
+)
+
+
+def _is_non_retryable_error(err_text):
+    low = (err_text or "").lower()
+    return any(p in low for p in _NON_RETRYABLE_ERRORS)
+
+
+def _detect_js_runtimes():
+    """Return yt-dlp js_runtimes dict for all available JS runtimes.
+
+    yt-dlp only enables deno by default.  When deno is bundled inside
+    python\\Scripts (via yt-dlp[default,deno]) it is picked first; if a
+    system install of node, bun or quickjs is present, include it too as
+    fallback so YouTube extraction and cookie-authenticated clients keep
+    working even without deno.
+    """
+    runtimes = {}
+    scripts_dir = sysconfig.get_path("scripts") or ""
+    exe_ext = sysconfig.get_config_var("EXE") or ""
+    for name, binary in (("deno", "deno"), ("node", "node"),
+                         ("bun", "bun"), ("quickjs", "qjs")):
+        bundled = os.path.join(scripts_dir, binary + exe_ext) if scripts_dir else ""
+        if bundled and os.path.isfile(bundled):
+            runtimes[name] = {"path": bundled}
+        else:
+            found = shutil.which(binary)
+            if found:
+                runtimes[name] = {"path": found}
+    return runtimes
+
+
+def _base_ytdlp_opts(cfg=None, cookies_browser=None, cookies_file=None):
+    """Build common yt-dlp options shared by downloads and track probes."""
+    cfg = cfg or {}
+    opts = {}
+    runtimes = _detect_js_runtimes()
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+    if importlib.util.find_spec("yt_dlp_ejs") is None:
+        opts["remote_components"] = ["ejs:github"]
+    if cfg.get("ffmpeg"):
+        opts["ffmpeg_location"] = cfg["ffmpeg"]
+
+    cb = cookies_browser if cookies_browser is not None else cfg.get("cookies_browser")
+    cf = cookies_file if cookies_file is not None else cfg.get("cookies_file")
+    if cb == "file":
+        if cf and os.path.isfile(cf):
+            opts["cookiefile"] = cf
+    elif cb and cb != "none":
+        opts["cookiesfrombrowser"] = (cb,)
+    elif cf and os.path.isfile(cf) and cb is None:
+        opts["cookiefile"] = cf
+    return opts
+
+
+def audio_tracks(url, cookies_browser=None, cookies_file=None):
     """Return the best display name for each available audio language."""
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True,
-            "noplaylist": True}
-    if cookies_browser:
-        opts["cookiesfrombrowser"] = (cookies_browser,)
+    opts = _base_ytdlp_opts(
+        cookies_browser=cookies_browser, cookies_file=cookies_file)
+    opts.update({"quiet": True, "no_warnings": True, "skip_download": True,
+                 "noplaylist": True})
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     tracks = {}
@@ -359,7 +434,16 @@ def run_download(t, cfg, thumb_dir):
     t.thumb_dir = thumb_dir
     variant = o.get("variant")
     variant_suffix = f".[{variant}]" if variant else ""
-    opts = {
+    if cfg.get("cookies_browser") == "file":
+        cf = (cfg.get("cookies_file") or "").strip()
+        if not cf or not os.path.isfile(cf):
+            t.status = "Failed"
+            t.note = T("Cookies file not found. Choose a valid cookies.txt file.")
+            t.retry_note = ""
+            _stopped_cleanup(t)
+            return
+    opts = _base_ytdlp_opts(cfg)
+    opts.update({
         "outtmpl": os.path.join(
             t.folder, f"%(title)s [%(id)s]{variant_suffix}.%(ext)s"),
         "format": o.get("fmt", "bv*+ba/b"),
@@ -371,7 +455,7 @@ def run_download(t, cfg, thumb_dir):
         "concurrent_fragment_downloads": o.get("segments", 4),
         "windowsfilenames": True,
         "merge_output_format": "mp4",
-    }
+    })
     if t.restart:
         opts["overwrites"] = True
         t.restart = False
@@ -380,10 +464,6 @@ def run_download(t, cfg, thumb_dir):
         opts["postprocessors"] = [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
              "preferredquality": "0"}]
-    if cfg.get("ffmpeg"):
-        opts["ffmpeg_location"] = cfg["ffmpeg"]
-    if cfg.get("cookies_browser"):
-        opts["cookiesfrombrowser"] = (cfg["cookies_browser"],)
     hook = _make_hook(t, thumb_dir)
     opts["progress_hooks"] = [hook]
     delay = max(0, int(cfg.get("retry_delay", 10)))
@@ -406,15 +486,19 @@ def run_download(t, cfg, thumb_dir):
             _stopped(t)
             return
         except yt_dlp.utils.DownloadError as e:
-            err = (str(e).splitlines() or ["download failed"])[0][:160]
+            err = (str(e).splitlines() or ["download failed"])[0][:300]
+            retryable = not _is_non_retryable_error(err)
         except Exception as e:
             if t.interrupt in ("pause", "cancel"):
                 _stopped(t)
                 return
-            err = (str(e) or type(e).__name__)[:160]
+            err = (str(e) or type(e).__name__)[:300]
+            retryable = not _is_non_retryable_error(err)
         # Download failed (error / dropped connection). Wait `delay`
         # seconds and try again; yt-dlp resumes the partial .part file.
-        if delay and t.interrupt is None and attempt < 8:
+        # Permanent errors (bot check, bad cookies, unavailable video) fail
+        # immediately instead of wasting 80s and worsening rate limits.
+        if retryable and delay and t.interrupt is None and attempt < 8:
             attempt += 1
             t.status = "Queued"
             t.retry_note = T("Retrying in %(n)d s (attempt %(a)d)") % {
